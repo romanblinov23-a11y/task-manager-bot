@@ -12,6 +12,7 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from config import settings
 from config.timeutil import today as tz_today
 from manager_report import storage, lifecycle
+from manager_report import event_dialog
 from manager_report.model import PLAN_FIELDS, with_answers, deviations
 from manager_report.questions import question_list, parse_answer, parse_plan_value
 from manager_report.service import collect, OpenMonthError, MissingPlansError, before
@@ -109,7 +110,9 @@ async def _start(message,context,uid,market,month):
             await _show_saved(message,context,uid,report);return
         if report['reporter_id']!=uid:
             await message.reply_text('Этот отчет уже заполняет другой сотрудник. Новый черновик поверх него не создается.');return
-        storage.set_dialog(uid,dict(kind='report',report_id=report['id']))
+        state=storage.get_dialog(uid) or {}
+        if state.get('report_id')!=report['id']:
+            storage.set_dialog(uid,dict(kind='report',report_id=report['id']))
         await _ask(message,context,uid,report);return
     if get_market_supervisor(market['id']) is None:
         await message.reply_text('Сначала назначьте подтвержденного Управляющего этого проекта через /employees.');return
@@ -155,6 +158,48 @@ async def _start(message,context,uid,market,month):
         _busy.discard(key)
 
 
+async def _ask_events(message, uid, report, state=None):
+    state = state or dict(kind='report', report_id=report['id'], field='events')
+    saved = copy.deepcopy(report['answers'].get('events', []))
+    draft = state.setdefault('event_draft', {'items': saved, 'item': {}, 'review': bool(saved)})
+    state['event_token'] = uuid4().hex[:8]
+    text, actions = event_dialog.prompt(draft)
+    text = f"{get_market(report['market_id'])['name']} · {report['month']} · Мероприятия\n\n" + text
+    if not draft['items'] and not draft['item']:
+        planned = report['model'].get('planned_events', [])
+        if planned:
+            text += '\n\nПлан маркетолога (подтверди только проведённые):\n' + '\n'.join(f"{e['event_date']} — {e['title']}" for e in planned)
+    storage.set_dialog(uid, state)
+    keyboard = [[InlineKeyboardButton(label, callback_data=f"mr:event:{report['id']}:{action}:{state['event_token']}")]
+                for label, action in actions]
+    keyboard.append([InlineKeyboardButton('Отмена диалога', callback_data='mr:cancel')])
+    await send_text(message, text, InlineKeyboardMarkup(keyboard))
+
+
+async def _event_reply(message, context, uid, report, state, text):
+    draft = copy.deepcopy(state.setdefault('event_draft', {'items': [], 'item': {}}))
+    try:
+        if '|' in text and not draft['item'] and not draft.get('review'):
+            entries = parse_answer({'kind': 'events'}, text, report)
+            draft['items'].extend(entries)
+            draft['review'] = True
+            ready = False
+        else:
+            ready = event_dialog.accept(draft, text, report)
+    except ValueError as error:
+        await message.reply_text(str(error));return
+    state['event_draft'] = draft
+    if not ready:
+        await _ask_events(message, uid, report, state);return
+    answers = copy.deepcopy(report['answers'])
+    answers['events'] = sorted(draft['items'], key=lambda e: (e['date'], e['title']))
+    if not storage.save_answers(report['id'], answers, report['revision']):
+        await message.reply_text('Отчет уже изменен. Открой его заново.');return
+    storage.set_dialog(uid, dict(kind='report', report_id=report['id']))
+    await message.reply_text(f"Мероприятия сохранены: {len(draft['items'])}.")
+    await _ask(message, context, uid, storage.get_report(report['id']))
+
+
 async def _ask(message,context,uid,report):
     if report['status']=='completed':
         await _show_saved(message,context,uid,report);return
@@ -163,6 +208,10 @@ async def _ask(message,context,uid,report):
     questions=_questions(report)
     for q in questions:
         if q['key'] not in report['answers']:
+            if q['key']=='events':
+                state=storage.get_dialog(uid) or {}
+                if state.get('report_id')!=report['id'] or state.get('field')!='events':state=None
+                await _ask_events(message,uid,report,state);return
             storage.set_dialog(uid,dict(kind='report',report_id=report['id'],field=q['key']))
             await send_text(message,f"{get_market(report['market_id'])['name']} · {report['month']}\n\n"+q['prompt'],cancel_keyboard())
             return
@@ -249,6 +298,8 @@ async def on_manager_report_reply(update,context):
     q=next((q for q in _questions(report) if q['key']==state.get('field')),None)
     if q is None:
         await message.reply_text('Для правки выбери поле кнопкой.',reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton('Изменить ответы',callback_data=f"mr:edit:{report['id']}")]]));return True
+    if q['key']=='events':
+        await _event_reply(message,context,uid,report,state,text);return True
     try:value=parse_answer(q,text,report)
     except ValueError as e:await message.reply_text(str(e));return True
     answers=copy.deepcopy(report['answers']);answers[q['key']]=value
@@ -278,11 +329,20 @@ async def on_manager_report_callback(update,context):
         market=next((m for m in available(uid) if m['id']==int(parts[2])),None)
         if not market:await query.answer('Нет доступа',show_alert=True);return
         await query.answer();await _start(query.message,context,uid,market,parts[3]);return
-    if action not in ('edit','field','send'):
+    if action not in ('edit','field','send','event'):
         await query.answer();return
     report=storage.get_report(int(parts[2]))
     if not report or report['reporter_id']!=uid or report['market_id'] not in {m['id'] for m in available(uid)}:
         await query.answer('Нет доступа к этому отчету',show_alert=True);return
+    if action=='event':
+        state=storage.get_dialog(uid)
+        if report['status'] not in ('collecting','review') or not state or state.get('report_id')!=report['id'] or state.get('field')!='events' or len(parts)!=5 or parts[4]!=state.get('event_token'):
+            await query.answer('Эта кнопка больше неактуальна',show_alert=True);return
+        commands={'add':'ещё мероприятие','done':'готово','back':'назад','none':'нет мероприятий'}
+        command=commands.get(parts[3]) if len(parts)>3 else None
+        if command is None:await query.answer();return
+        await query.answer()
+        await _event_reply(query.message,context,uid,report,state,command);return
     if action in ('edit','field'):
         if report['status'] not in ('collecting','review'):
             await query.answer('Подтвержденный отчет не редактируется',show_alert=True);return
@@ -292,6 +352,8 @@ async def on_manager_report_callback(update,context):
                 [InlineKeyboardButton(q['label'],callback_data=f"mr:field:{report['id']}:{q['key']}")] for q in _questions(report)]));return
         q=next((q for q in _questions(report) if q['key']==parts[3]),None)
         if q is None:await query.message.reply_text('Поле больше не требуется.');return
+        if q['key']=='events':
+            await _ask_events(query.message,uid,report);return
         storage.set_dialog(uid,dict(kind='report',report_id=report['id'],field=q['key']))
         await send_text(query.message,q['prompt'],cancel_keyboard());return
     await query.answer()

@@ -294,8 +294,8 @@ def build_report(model,answers,market,path,demo=False,provided_on=None):
             vals.append((fmt(val,unit)+' / '+label,col))
         rows.append([date_label(event['date'])+' · '+event['title'],event['participants'],*vals,event['comment']])
     if rows:
-        p.table(M,210,CW,['Дата / активность','Участ.','Выручка / Δ','Чеки / Δ','Ср. чек / Δ','Влияние на спот / вывод'],rows,
-                weights=[2,0.6,1.35,1.0,1.35,3.2],maxh=345,size=10.7,minsize=9.3)
+        p.table(M,210,CW,['Дата / активность','Участники','Выручка / Δ','Чеки / Δ','Ср. чек / Δ','Влияние на спот / вывод'],rows,
+                weights=[1.8,1.2,1.25,1.0,1.25,3.0],maxh=345,size=10.7,minsize=9.3)
     else:p.text(M,250,'Управляющий подтвердил: мероприятий не было.',20)
     p.paragraph(M,566,CW,'Финансовые показатели относятся ко всему дню, включая дни с несколькими активностями. Сравнение со средним днем месяца не доказывает дополнительную выручку именно от события.',9.6,maxh=24,color=GRAY);p.end()
     # 8 — компактно, без потери обязательных объяснений.

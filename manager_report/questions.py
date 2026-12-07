@@ -63,10 +63,8 @@ def question_list(report, previous=None, planned_events=None):
             'Сколько всего блюд продано за отчетный месяц? Пришли общее количество проданных единиц. '
             'Это не число уникальных позиций меню. Чеки возьму из НИМБа, наполненность посчитаю сам.')),
         dict(key='events',kind='events',label='Мероприятия',prompt=(
-            'Какие мероприятия, коллаборации и маркетинговые активности фактически проведены?\n'
-            'По событию на строку:\nДД.ММ.ГГГГ | название | фактические участники | комментарий\n'
-            'В комментарии к каждому: влияние на развитие спота, что сработало, что улучшить. '
-            'До 220 символов на комментарий. Если событий не было — «нет мероприятий». Планы не считаются фактом.'+events_note)),
+            'Добавим проведённые мероприятия по одному: дата, название, участники и итог. '
+            'Разделители и специальные форматы не нужны. Планы не считаются фактом.'+events_note)),
         dict(key='payouts',kind='payouts',label='График выплат',prompt=(
             'Планируемый график выплат начисленных дивидендов всего проекта (до учета доли УК), по платежу на строку:\n'
             'ДД.ММ.ГГГГ | сумма | комментарий\n'
@@ -169,13 +167,15 @@ def parse_answer(question,text,report):
         for line in lines(text):
             parts=[p.strip() for p in line.split('|')]
             if len(parts)!=4:raise ValueError('Мероприятие: дата | название | участники | индивидуальный комментарий.')
-            day=full_date(parts[0])
+            from manager_report.event_dialog import event_date
+            match=re.search(r'\d{1,2}\.\d{1,2}\.\d{4}\.?$',parts[0])
+            day=event_date(match.group() if match else parts[0],report)
             if day[:7]!=report['month']:raise ValueError('Мероприятия должны относиться к отчетному месяцу.')
             if day not in report['model']['days']:raise ValueError('В НИМБе нет дневных данных на эту дату.')
             title=bounded(parts[1],80,'Название');identity=(day,title.casefold())
             if identity in seen:raise ValueError('Мероприятие повторяется.')
             seen.add(identity)
-            events.append(dict(date=day,title=title,participants=positive_int(parts[2]),comment=bounded(parts[3],220,'Комментарий события')))
+            events.append(dict(date=day,title=title,participants=(positive_int(parts[2]) if parts[2].isdigit() else bounded(parts[2],80,'Участники')),comment=bounded(parts[3],220,'Комментарий события')))
         if not events:raise ValueError('Пришлите список или «нет мероприятий».')
         return sorted(events,key=lambda e:(e['date'],e['title']))
     if kind=='payouts':

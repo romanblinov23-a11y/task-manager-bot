@@ -290,6 +290,9 @@ def test_full_questionnaire_preview_approval_and_persistent_delivery(monkeypatch
                 'past_tasks':'\n'.join(f'Прошлая задача {i} | 20.10.2026 | Выполнено 20.10.2026' for i in range(5)),
                 'next_tasks':'\n'.join(f'Новая задача {i} | 20.11.2026 | Обучение | Повысить качество' for i in range(5)),
             }
+            if field=='events':
+                draft=state.get('event_draft',{})
+                forms[field]='готово' if draft.get('review') else ('04.10', 'Каппинг', '18 гостей', 'Привлек новых гостей; формат стоит повторить.')[len(draft.get('item',{}))]
             if field=='deviations':
                 q=next(q for q in flow._questions(r) if q['key']=='deviations')
                 forms[field]=','.join(str(i['id']) for i in q['issues'])+' | Общая причина | Пересмотреть процессы | Вернуться к плану | 15.11.2026'
