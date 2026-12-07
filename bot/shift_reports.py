@@ -1,11 +1,15 @@
 import asyncio
 import html
+import logging
 import re
 from datetime import date as _date
 from datetime import timedelta
 
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+from telegram.error import NetworkError
+
+logger = logging.getLogger(__name__)
 
 from bot.onboarding import get_display_name
 from config.settings import ROMAN_TELEGRAM_ID, SHIFT_REPORT_ESCALATE_OFFSET_MINUTES
@@ -888,7 +892,23 @@ async def _ask_current_question(bot: Bot, message, user_id: str) -> None:
         await _finish_collection(bot, message, user_id)
         return
     progress = f"Шаг {idx + 1} из {len(questions)}"
-    await message.reply_text(f"{progress}\n\n{questions[idx]['prompt']}")
+    # Answers are already committed. Never advance again when only delivery failed.
+    state["question_delivered"] = False
+    text = f"{progress}\n\n{questions[idx]['prompt']}"
+    if state.get("resuming"):
+        text = "Предыдущие ответы сохранены. Продолжаем с незаполненного вопроса.\n\n" + text
+    for attempt in range(3):
+        try:
+            await message.reply_text(text)
+        except NetworkError:
+            if attempt == 2:
+                logger.exception("Не доставлен вопрос отчета %s, шаг %s; ответы сохранены", state["report_id"], idx + 1)
+                return
+            await asyncio.sleep(attempt + 1)
+        else:
+            state["question_delivered"] = True
+            state.pop("resuming", None)
+            return
 
 
 async def _dispatch_team_report_now(bot: Bot, market: dict, report_date: str, data: dict) -> bool:
@@ -993,16 +1013,24 @@ async def _begin_collection(bot: Bot, message, user_id: int, market: dict, repor
             answers.setdefault("avg_check_prev", prev_report["data"]["avg_check"])
             answers.setdefault("guests_prev", prev_report["data"]["guests"])
 
+    questions = _build_questions(report_date, answers)
+    step_index = next((i for i, question in enumerate(questions)
+                       if not str(answers.get(question["key"], "")).strip()), len(questions))
     _pending[str(user_id)] = {
         "market_id": market["id"],
         "market_name": market["name"],
         "report_date": report_date,
         "report_id": report["id"],
-        "step_index": 0,
+        "step_index": step_index,
+        "resuming": step_index > 0,
         "answers": answers,
-        "questions": _build_questions(report_date, answers),
+        "questions": questions,
         "is_supervisor_filling": _is_market_supervisor(user_id, market["id"]),
     }
+    recon = _validate_reconciliation(answers)
+    if recon:
+        await _handle_reconciliation_failure(message, _pending[str(user_id)], recon[0], recon[1])
+        return
     await _ask_current_question(bot, message, str(user_id))
 
 
@@ -1554,6 +1582,13 @@ async def on_shift_report_reply(update: Update, context: ContextTypes.DEFAULT_TY
     if not state:
         return False
 
+    if state.get("question_delivered") is False:
+        # The user has not seen the next question. Do not treat a repeated answer
+        # or a request to continue as an answer to a different field.
+        state["resuming"] = True
+        await _ask_current_question(context.bot, update.effective_message, user_id)
+        return True
+
     fix_key = state.get("awaiting_fix_key")
     if fix_key:
         question = _QUESTION_BY_KEY[fix_key]
@@ -1570,7 +1605,8 @@ async def on_shift_report_reply(update: Update, context: ContextTypes.DEFAULT_TY
             await _handle_reconciliation_failure(update.effective_message, state, recon[0], recon[1])
             return True
 
-        state["step_index"] += 1
+        state["step_index"] = next((i for i, q in enumerate(state["questions"])
+                                    if not str(state["answers"].get(q["key"], "")).strip()), len(state["questions"]))
         save_report_data(state["report_id"], state["answers"])
         await _ask_current_question(context.bot, update.effective_message, user_id)
         return True
