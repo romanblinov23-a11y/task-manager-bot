@@ -118,18 +118,18 @@ async def _start(message,context,uid,market,month):
         await message.reply_text('Данные этого отчета уже загружаются. Повтори команду после завершения.');return
     _busy.add(key)
     try:
-        await message.reply_text('Проверяю закрытие месяца в НИМБе. Если месяц закрыт, загружу данные отчета — это может занять несколько минут.')
+        await message.reply_text('Проверяю первые 5 этапов в разделе «Закрытие месяца» НИМБа. Если они пройдены, загружу данные отчета — это может занять несколько минут. Полного закрытия ждать не нужно.')
         plan=storage.get_plan(market['id'],month)
         try:
             model=await asyncio.to_thread(collect,market['surf_spot_key'],month,plan)
-        except OpenMonthError:
-            await message.reply_text('Месяц '+month+' не закрыт в НИМБе. Отчет не начат. После закрытия нажми повторную проверку.',reply_markup=InlineKeyboardMarkup([
+        except OpenMonthError as error:
+            await message.reply_text('Отчет за '+month+' пока не начат. '+(str(error) or 'Нужно пройти первые 5 этапов закрытия месяца в НИМБе.')+'\nПосле выполнения нажми повторную проверку.',reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton('Проверить снова',callback_data=f"mr:project:{market['id']}:{month}")]]));return
         except MissingPlansError:
             await message.reply_text('Для этого спота Роман еще не настроил планы гостевых KPI. Нужна команда /manager_kpi_plan '+month+'. Отчет не начат.');return
         except Exception:
             logger.exception('Не удалось получить данные нового отчета market=%s month=%s',market['id'],month)
-            await message.reply_text('Не удалось подтвердить закрытие месяца или получить полные данные НИМБа. Анкета не начата. Повтори команду позже; статус не считается закрытым при ошибке.');return
+            await message.reply_text('Не удалось подтвердить первые 5 этапов закрытия месяца или получить полные данные НИМБа. Анкета не начата. Повтори команду позже; ошибка проверки не дает допуск к отчету.');return
         # История наполненности возможна только из ранее завершенного отчета, не из чека/гостей.
         last_year=storage.find_report(market['id'],f'{int(month[:4])-1}{month[4:]}')
         if last_year and last_year['status']=='completed':

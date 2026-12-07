@@ -48,6 +48,16 @@ SPOTS = {
 }
 
 
+# Порядок проверен по разделу НИМБа «Закрытие месяца», а не по порядку JSON.
+REPORT_CLOSING_STAGES = (
+    ('documents_relevance', 'Проверка готовности к закрытию'),
+    ('reconciliation', 'Проверка взаиморасчетов'),
+    ('cash_flow_update', 'Обновление и проверка ОДДС'),
+    ('rewards_with_holdings', 'Проверка вознаграждений и удержаний'),
+    ('preclose_reliability_index', 'Проверка удержаний IIKO и достоверности учета'),
+)
+
+
 @dataclass
 class DayData:
     """Данные по одному дню из таблицы 'Анализ продаж'."""
@@ -353,6 +363,38 @@ class SurfCoffeeClient:
         if len(rows) != 1 or type(rows[0].get('is_close')) is not bool:
             raise RuntimeError('Статус выбранного месяца неизвестен')
         return {'month': month, 'closed': rows[0]['is_close']}
+
+    def get_report_admission(self, spot_key: str, month: str) -> dict:
+        """Допуск к отчету: закрытый месяц либо первые пять завершенных этапов.
+
+        Общий статус закрытия не меняется: его использует также дашборд.
+        GET выполняется без показа/подтверждения экрана завершения закрытия.
+        """
+        admission = self.get_month_admission(spot_key, month)
+        if admission['closed'] is True:
+            return {**admission, 'report_allowed': True, 'basis': 'closed_month'}
+        resp = self._with_retry(lambda: self._client.get(
+            f'{BASE_URL}/api/v3/month-closing', params={'check_completion_screen': 0}))
+        resp.raise_for_status()
+        body = resp.json()
+        data = body.get('data') if isinstance(body, dict) else None
+        if not isinstance(body, dict) or body.get('success') is not True or not isinstance(data, dict):
+            raise RuntimeError('Не получены этапы закрытия месяца')
+        closing, stages = data.get('closing'), data.get('stages')
+        if (not isinstance(closing, dict) or closing.get('period') != month
+                or not isinstance(stages, dict) or not isinstance(closing.get('status'), str)):
+            raise RuntimeError('Этапы закрытия не относятся к выбранному месяцу')
+        if any(not isinstance(stages.get(key), str) for key, _ in REPORT_CLOSING_STAGES):
+            raise RuntimeError('Получены неполные статусы первых пяти этапов')
+        required = [{'code': key, 'title': title, 'status': stages[key],
+                     'completed': stages[key] in ('approved', 'completed')}
+                    for key, title in REPORT_CLOSING_STAGES]
+        # Ошибка более позднего этапа не отменяет пройденные первые пять.
+        # Сброс, недоступность и неизвестный статус не дают допуск по старым данным.
+        blocked = closing['status'] not in ('in_progress', '1c-closing', 'completed', 'error')
+        return {**admission, 'report_allowed': not blocked and all(r['completed'] for r in required),
+                'basis': 'first_five_stages', 'closing_status': closing['status'],
+                'closing_id': closing.get('id'), 'required_stages': required}
 
     def get_monthly_source(self, name: str, spot_key: str, month: str) -> dict:
         """Только проверенные маршруты чтения нового отчета управляющего."""

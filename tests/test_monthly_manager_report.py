@@ -174,7 +174,7 @@ def test_closed_gate_prevents_any_collection_or_questions(monkeypatch):
     class Client:
         def __init__(self,*args):pass
         def login(self):calls.append('login')
-        def get_month_admission(self,*args):return dict(month=MONTH,closed=False)
+        def get_report_admission(self,*args):return dict(month=MONTH,closed=False,report_allowed=False)
         def get_pnl_year(self,*args):pytest.fail('No financial queries before closed admission')
         def close(self):calls.append('close')
     monkeypatch.setattr(service,'SurfCoffeeClient',Client)
@@ -244,7 +244,7 @@ def test_flow_open_month_does_not_create_draft_or_ask_questions(monkeypatch):
     asyncio.run(flow.on_manager_report_command(u,SimpleNamespace(args=[MONTH])))
     assert storage.find_report(market['id'],MONTH) is None
     assert storage.get_dialog(99) is None
-    assert any('не закрыт' in c.args[0] for c in u.effective_message.reply_text.call_args_list)
+    assert any('первые 5 этапов' in c.args[0] for c in u.effective_message.reply_text.call_args_list)
 
 
 def test_kpi_settings_and_callbacks_are_roman_only_and_spot_specific(monkeypatch):

@@ -23,9 +23,12 @@ def collect(spot, month, plan):
     client = SurfCoffeeClient(SURF_EMAIL, SURF_PASSWORD)
     try:
         client.login()
-        admission = client.get_month_admission(spot, month)
-        if admission.get('closed') is not True:
-            raise OpenMonthError('Месяц не закрыт в НИМБе. Закройте месяц и повторите проверку.')
+        admission = client.get_report_admission(spot, month)
+        if admission.get('report_allowed') is not True:
+            missing = [f"{i}. {row['title']}" for i, row in enumerate(admission.get('required_stages', []), 1)
+                       if not row['completed']]
+            detail = ('\nОсталось пройти:\n' + '\n'.join(missing)) if missing else ''
+            raise OpenMonthError('В НИМБе еще не пройдены первые 5 этапов закрытия месяца.' + detail)
         admission['checked_at'] = stamp()
         if not plan or any(key not in plan.get('values', {}) for key in PLAN_FIELDS):
             raise MissingPlansError('Роман еще не настроил планы гостевых KPI для этого проекта и месяца.')

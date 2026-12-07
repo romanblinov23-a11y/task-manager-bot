@@ -79,7 +79,7 @@ async def schedule(bot,at=None):
             label=f"{market['name']} · {month}"
             # После перезапуска актуальные события догоняются, устаревшее напоминание не шлем.
             if at.day<=3 and (at.day>1 or at.hour>=10) and not provided:
-                life.queue(prefix+f':reminder:{uid}',uid,f'Ежемесячный отчет · {label}\nПредоставь отчет до 5-го числа, 18:00 МСК. Заполнение доступно после закрытия месяца в НИМБе.', [('Начать / продолжить отчет',f'mr:project:{mid}:{month}')])
+                life.queue(prefix+f':reminder:{uid}',uid,f'Ежемесячный отчет · {label}\nПредоставь отчет до 5-го числа, 18:00 МСК. Заполнение доступно после первых 5 этапов в разделе «Закрытие месяца» НИМБа. Полного закрытия ждать не нужно.', [('Начать / продолжить отчет',f'mr:project:{mid}:{month}')])
             if at.day>=4 and (at.day>4 or at.hour>=18) and not provided:
                 life.queue(prefix+f':status:{uid}',uid,f'Статус отчета · {label}\nЗакрыт ли месяц? Успеешь предоставить отчет до 5-го, 18:00 МСК? Ответ будет передан Роману.',[('Сообщить статус',f'ml:status:{mid}:{month}')])
             due=life.deadline(month)
