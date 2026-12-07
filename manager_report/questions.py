@@ -43,6 +43,35 @@ def parse_plan_value(kind,text):
     return value
 
 
+def payroll_question(model):
+    def rubles(value):
+        return f'{value:,.2f}'.replace(',', ' ').replace('.', ',') + ' ₽'
+
+    rows = model['payroll_rows']
+    total = sum(row['amount'] for row in rows if row['amount'] is not None)
+    difference = total - model['fot']
+    direction = 'больше' if difference > 0 else 'меньше'
+    details = '\n'.join(
+        '• ' + row['label'] + ': ' + (rubles(row['amount']) if row['amount'] is not None else 'нет данных')
+        for row in rows)
+    return (
+        'Нужна сверка расходов на команду\n\n'
+        'Бот сравнил две суммы за отчётный месяц:\n'
+        '1. Фонд оплаты труда (ФОТ) по отчёту о прибылях и убытках (P&L), '
+        'после исключения НДФЛ управляющего: ' + rubles(model['fot']) + '.\n'
+        '2. Сумма расшифровки начислений, собранной ботом: ' + rubles(total) + '.\n\n'
+        'Из чего собрана расшифровка:\n' + details + '\n'
+        'В строках расшифровки начисления и удержания управляющего исключены; '
+        'НДФЛ показан без НДФЛ управляющего, страховые взносы — общей суммой из P&L.\n\n'
+        'Расшифровка ' + direction + ' суммы ФОТ на ' + rubles(abs(difference)) + '. '
+        'Это расхождение расчётов, а не подтверждённая ошибка. Причина пока не установлена.\n\n'
+        'Знаешь, чем объясняется разница? Кратко напиши причину и что удалось проверить '
+        '(до 180 символов). Если пока не знаешь, можно ответить: '
+        '«Причина пока не установлена. Нужна сверка начислений с ФОТ в P&L». '
+        'Ответ сохранится как комментарий; сумму ФОТ бот автоматически не меняет.'
+    )
+
+
 def question_list(report, previous=None, planned_events=None):
     model=with_answers(report['model'],report['answers'])
     staff=model['staff']
@@ -71,9 +100,8 @@ def question_list(report, previous=None, planned_events=None):
             'Если выплат пока не планируете: нет выплат | причина. Фактические прошлые платежи не заменяют план.')),
     ]
     if abs(model.get('payroll_difference',0))>1:
-        questions.append(dict(key='payroll_note',kind='payroll_note',label='Сверка ФОТ',prompt=(
-            f"Детализация начислений отличается от ФОТ P&L на {model['payroll_difference']:,.2f} руб. "
-            'Сумму P&L не меняем. Поясни различие источников и что сверено (до 180 символов).')))
+        questions.append(dict(key='payroll_note',kind='payroll_note',label='Сверка ФОТ',
+                              prompt=payroll_question(model)))
     if model['indirect']:
         groups={}
         for i,row in enumerate(model['indirect'],1):groups.setdefault(row['group'],[]).append(i)
