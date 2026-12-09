@@ -100,14 +100,30 @@ def signature(uid):
     return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
 
 
-async def sync_keyboard(bot,uid):
-    """Рассылает панель только при первом включении или изменении доступных кнопок."""
+def remember_keyboard(uid):
+    """Record only a keyboard actually delivered in a menu or release message."""
+    new = signature(uid)
+    c = get_connection()
+    try:
+        with c:
+            if new:
+                c.execute('INSERT INTO bot_menu_keyboard VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET signature=excluded.signature', (uid, new))
+            else:
+                c.execute('DELETE FROM bot_menu_keyboard WHERE user_id=?', (uid,))
+    finally:
+        c.close()
+
+
+async def sync_keyboard(bot,uid,*,notify=True):
+    """Updates on explicit access changes; startup is silent, release notes carry the keyboard."""
+    if not notify:
+        return
     c=get_connection()
     try:
         row=c.execute('SELECT signature FROM bot_menu_keyboard WHERE user_id=?',(uid,)).fetchone()
         new=signature(uid)
         if (row['signature'] if row else None)==new:return
-        text='Добавил кнопки под полем ввода. Отчеты, команда и настройки теперь под рукой. Главное меню можно открыть командой /menu.' if new else 'Доступные разделы изменились. Меню обновлено.'
+        text='Твое меню обновлено с учетом доступных разделов. Открыть — /menu.' if new else 'Доступные разделы изменились. Меню обновлено.'
         try:await bot.send_message(chat_id=uid,text=text,reply_markup=reply_keyboard(uid))
         except Exception as e:
             logger.warning('Не удалось обновить панель команд пользователя %s (%s)',uid,type(e).__name__);return
@@ -136,6 +152,7 @@ async def show_menu(message,uid):
     if not allowed(uid):
         await message.reply_text('Меню появится после подтверждения доступа управляющего.',reply_markup=ReplyKeyboardRemove());return
     await message.reply_text('Главное меню. Частые действия — на кнопках под полем ввода.',reply_markup=reply_keyboard(uid))
+    remember_keyboard(uid)
     if is_roman(uid):await message.reply_text('Выбери раздел:',reply_markup=inline_menu(uid))
 
 

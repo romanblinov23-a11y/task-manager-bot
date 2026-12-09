@@ -344,6 +344,14 @@ async def _shift_report_dispatch_job(context) -> None:
     await send_pending_reports(context.bot)
 
 
+async def _release_updates_job(context) -> None:
+    from bot.release_updates import send_current_release
+    try:
+        await send_current_release(context.bot)
+    except Exception:
+        logging.getLogger(__name__).exception('Не удалось доставить уведомления об обновлении; бот продолжает работу')
+
+
 async def _manager_report_schedule_job(context) -> None:
     await schedule_manager_reports(context.bot)
 
@@ -424,12 +432,14 @@ async def _set_bot_commands(app) -> None:
             scope=BotCommandScopeChat(chat_id=int(owner_id)),
         )
     if ROMAN_TELEGRAM_ID:
-        await sync_keyboard(app.bot, int(ROMAN_TELEGRAM_ID))
+        await sync_keyboard(app.bot, int(ROMAN_TELEGRAM_ID), notify=False)
     # Уже подтверждённым сотрудникам восстанавливаем их персональное меню —
     # иначе после смены дефолтного списка на /start они бы его потеряли.
     for manager in list_managers():
         if manager["status"] == "active":
-            await sync_employee_commands(app.bot, manager["telegram_user_id"])
+            await sync_employee_commands(app.bot, manager["telegram_user_id"], notify=False)
+
+    await _release_updates_job(app)
 
 
 def main() -> None:
@@ -690,6 +700,7 @@ def main() -> None:
     app.job_queue.run_daily(_shift_report_dispatch_job, time=_parse_time(SHIFT_REPORT_DISPATCH_TIME, TZ))
     app.job_queue.run_repeating(_spot_event_schedule_job, interval=60, first=5)
     app.job_queue.run_repeating(_manager_report_schedule_job, interval=60, first=10)
+    app.job_queue.run_repeating(_release_updates_job, interval=300, first=300)
     app.job_queue.run_daily(_team_morning_report_job, time=_parse_time(TEAM_MORNING_REPORT_TIME, TZ))
     app.job_queue.run_daily(_handover_schedule_reminder_job, time=_parse_time(SHIFT_SCHEDULE_REMINDER_TIME, TZ))
     # Как и у вечернего отчёта, каждая точка задаёт своё время запроса

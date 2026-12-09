@@ -131,14 +131,17 @@ def _commands_for_manager(manager: dict) -> list[BotCommand]:
     return commands
 
 
-async def sync_employee_commands(bot, uid: int) -> None:
+async def sync_employee_commands(bot, uid: int, *, notify: bool = True) -> None:
     """Обновляет персональное меню команд сотрудника в Telegram под его
     текущие блоки/роль/статус. Если доступа нет (ещё не подтверждён или
     удалён) — персональное меню снимается, и он видит только дефолтное
     (/start, см. main.py), пока владелец не подтвердит доступ."""
     from bot.menu import sync_keyboard, is_roman
+    if notify:
+        from bot.release_updates import baseline_current_release
+        baseline_current_release(uid)
     if is_roman(uid):
-        await sync_keyboard(bot, uid)
+        await sync_keyboard(bot, uid, notify=notify)
         return
     manager = get_manager(uid)
     if not manager or manager["status"] != "active":
@@ -146,7 +149,7 @@ async def sync_employee_commands(bot, uid: int) -> None:
             await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=uid))
         except Exception:
             pass
-        await sync_keyboard(bot, uid)
+        await sync_keyboard(bot, uid, notify=notify)
         return
     commands = _commands_for_manager(manager)
     try:
@@ -156,7 +159,7 @@ async def sync_employee_commands(bot, uid: int) -> None:
             await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id=uid))
     except Exception:
         pass
-    await sync_keyboard(bot, uid)
+    await sync_keyboard(bot, uid, notify=notify)
 
 
 def _manager_list_keyboard(markets: list[dict], legacy: list[dict]) -> InlineKeyboardMarkup:
