@@ -8,12 +8,13 @@ from config.settings import SURF_EMAIL, SURF_PASSWORD
 from revenue.surfcoffee_client import SurfCoffeeClient
 
 
-def fetch_nimba_inputs(spot_key: str, month: str) -> dict:
+def fetch_nimba_inputs(spot_key: str, month: str, *, include_inventory: bool = True) -> dict:
     """month — 'YYYY-MM'. Возвращает ключи, которые ждёт fp_report.build.build_report."""
     client = SurfCoffeeClient(SURF_EMAIL, SURF_PASSWORD)
     try:
         client.login()
-        return {
+        inventory = client.get_inventory_report(spot_key, month) if include_inventory else None
+        inputs = {
             "pnl": client.get_pnl_year(spot_key, int(month[:4])),
             "manager": client.get_manager_report(spot_key, month),
             "vozn": client.get_awards_shifts(spot_key, month),
@@ -21,5 +22,8 @@ def fetch_nimba_inputs(spot_key: str, month: str) -> dict:
             "shtat": client.get_staff_norm(spot_key),
             "grafik": client.get_timetable(spot_key, month),
         }
+        if inventory is not None:
+            inputs['inventory'] = inventory
+        return inputs
     finally:
         client.close()

@@ -350,6 +350,11 @@ class SurfCoffeeClient:
     def close(self):
         self._client.close()
 
+    def get_inventory_report(self, spot_key: str, month: str) -> dict:
+        """Последняя утвержденная инвентаризация из реестра за выбранный месяц."""
+        from revenue.inventory import fetch_inventory_report
+        return fetch_inventory_report(self, spot_key, month)
+
     def get_month_admission(self, spot_key: str, month: str) -> dict:
         """Явный статус закрытия. Отсутствующий/небулев статус — не разрешение."""
         self.switch_spot(SPOTS[spot_key]['id'])

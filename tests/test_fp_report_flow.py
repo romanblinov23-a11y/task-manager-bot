@@ -1,7 +1,7 @@
 import asyncio
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -162,3 +162,108 @@ def test_founders_command_is_hidden_from_other_owners(monkeypatch):
     menus = {call.kwargs['scope'].chat_id: [command.command for command in call.args[0]] for call in bot.set_my_commands.call_args_list if hasattr(call.kwargs['scope'], 'chat_id')}
     assert 'founders_report' in menus[42]
     assert 'founders_report' not in menus[99]
+
+
+def inventory_snapshot():
+    return {'source': 'nimba', 'spot_key': 'park_gorkogo', 'month': '2026-11',
+            'document_id': 696, 'document_number': '696', 'document_date': '2026-11-30',
+            'status': 'approved', 'positions': [{'code': 'coffee', 'name': 'Кофе', 'book_qty': 10.0,
+            'fact_qty': 9.0, 'diff_qty': -1.0, 'diff_sum': -6000.0}]}
+
+
+def test_inventory_excel_no_longer_required_and_existing_documents_resume(chat, monkeypatch):
+    update, message = chat
+    session = {'market_id': 1, 'month': '2026-11', 'stage': 'files'}
+    storage.save_session(42, session)
+    directory = storage.session_dir(42)
+    (directory / 'template.docx').write_bytes(b'template')
+    (directory / 'previous.docx').write_bytes(b'previous')
+    collect = AsyncMock()
+    monkeypatch.setattr(flow, '_start_collect', collect)
+    asyncio.run(flow.on_fp_report_command(update, SimpleNamespace(args=[])))
+    collect.assert_awaited_once()
+    assert flow._missing_files(42, session) == []
+    assert (directory / 'template.docx').read_bytes() == b'template'
+    assert (directory / 'previous.docx').read_bytes() == b'previous'
+
+
+def test_collection_uses_nimba_inventory_when_excel_not_uploaded(chat, monkeypatch):
+    storage.save_session(42, {'month': '2026-11', 'stage': 'collecting'})
+    source = {'inventory': inventory_snapshot()}
+    fetch = Mock(return_value=source)
+    monkeypatch.setattr(flow, 'fetch_nimba_inputs', fetch)
+    observed = {}
+    def questions(inputs, positions, month, previous):
+        observed['positions'] = positions
+        return [{'key': 'inv:coffee'}]
+    monkeypatch.setattr(flow, 'build_questions', questions)
+    inputs, result = flow._collect_sync(42, 'park_gorkogo', '2026-11')
+    fetch.assert_called_once_with('park_gorkogo', '2026-11', include_inventory=True)
+    assert result == [{'key': 'inv:coffee'}]
+    assert observed['positions'][0].diff_sum == -6000
+    assert inputs['inventory']['document_id'] == 696
+    assert 'loaded_at' in inputs['inventory']
+
+
+def test_uploaded_excel_remains_an_explicit_fallback(chat, monkeypatch):
+    from fp_report.inventory import Position
+    storage.save_session(42, {'month': '2026-11', 'stage': 'retry', 'inventory_file_month': '2026-11'})
+    (storage.session_dir(42) / 'inventory.xlsx').write_bytes(b'excel')
+    fetch = Mock(return_value={})
+    monkeypatch.setattr(flow, 'fetch_nimba_inputs', fetch)
+    monkeypatch.setattr(flow, 'load_save_positions', lambda path: [Position('milk', 'Молоко', 3., 1., -2., -200.)])
+    monkeypatch.setattr(flow, 'build_questions', lambda *args: [])
+    inputs, _ = flow._collect_sync(42, 'park_gorkogo', '2026-11')
+    fetch.assert_called_once_with('park_gorkogo', '2026-11', include_inventory=False)
+    assert inputs['inventory']['source'] == 'xlsx'
+    assert inputs['inventory']['positions'][0]['diff_sum'] == -200
+
+
+def test_old_excel_not_reused_for_another_report_month(chat, monkeypatch):
+    storage.save_session(42, {'month': '2026-11', 'stage': 'collecting', 'inventory_file_month': None})
+    (storage.session_dir(42) / 'inventory.xlsx').write_bytes(b'old excel')
+    fetch = Mock(return_value={'inventory': inventory_snapshot()})
+    monkeypatch.setattr(flow, 'fetch_nimba_inputs', fetch)
+    monkeypatch.setattr(flow, 'load_save_positions', lambda path: pytest.fail('Old Excel must not be used'))
+    monkeypatch.setattr(flow, 'build_questions', lambda *args: [])
+    inputs, _ = flow._collect_sync(42, 'park_gorkogo', '2026-11')
+    assert inputs['inventory']['source'] == 'nimba'
+    assert (storage.session_dir(42) / 'inventory.xlsx').read_bytes() == b'old excel'
+
+
+def test_final_docx_uses_frozen_inventory_and_real_date_after_restart(chat, monkeypatch, tmp_path):
+    _, message = chat
+    report = tmp_path / 'finished.docx';report.write_bytes(b'finished')
+    inputs = {key: {} for key in ['pnl', 'manager', 'vozn', 'komanda', 'shtat', 'grafik']}
+    inputs['inventory'] = inventory_snapshot()
+    storage.save_session(42, {'market_id': 1, 'month': '2026-11', 'stage': 'questions', 'answers': {}})
+    storage.save_inputs(42, inputs)
+    monkeypatch.setattr(flow, 'get_market', lambda mid: {'name': 'Парк', 'surf_spot_key': 'park_gorkogo'})
+    monkeypatch.setattr(flow, 'load_save_positions', lambda *args: pytest.fail('Must use frozen NIMB snapshot'))
+    monkeypatch.setattr(flow, 'fetch_nimba_inputs', lambda *args: pytest.fail('Must not reread NIMB at build time'))
+    monkeypatch.setattr(flow, '_previous_defaults', lambda uid: {})
+    build = Mock(return_value=str(report))
+    monkeypatch.setattr(flow, 'build_report', build)
+    monkeypatch.setattr(flow, 'count_open_fields', lambda path: 0)
+    bot = SimpleNamespace(send_document=AsyncMock())
+    asyncio.run(flow._finish(message, SimpleNamespace(bot=bot), 42, storage.load_session(42)))
+    assert build.call_args.kwargs['inventory_date'] == '2026-11-30'
+    assert build.call_args.kwargs['inventory_positions'][0].diff_sum == -6000
+    bot.send_document.assert_awaited_once()
+    assert bot.send_document.call_args.kwargs['chat_id'] == 42
+
+
+def test_inventory_failure_keeps_documents_and_does_not_create_zero_questions(chat, monkeypatch):
+    _, message = chat
+    session = {'market_id': 1, 'month': '2026-11', 'stage': 'collecting', 'answers': {}}
+    storage.save_session(42, session)
+    (storage.session_dir(42) / 'template.docx').write_bytes(b'template')
+    (storage.session_dir(42) / 'previous.docx').write_bytes(b'previous')
+    monkeypatch.setattr(flow, 'get_market', lambda mid: {'surf_spot_key': 'park_gorkogo'})
+    def failed(*args):raise ValueError('Нет утвержденной инвентаризации')
+    monkeypatch.setattr(flow, '_collect_sync', failed)
+    asyncio.run(flow._collect(message, SimpleNamespace(), 42, session))
+    assert storage.load_session(42)['stage'] == 'retry'
+    assert 'questions' not in storage.load_session(42)
+    assert (storage.session_dir(42) / 'template.docx').read_bytes() == b'template'
+    assert (storage.session_dir(42) / 'previous.docx').read_bytes() == b'previous'

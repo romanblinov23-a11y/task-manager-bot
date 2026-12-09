@@ -1,4 +1,4 @@
-"""Раздел 3 месячного отчёта для ФП — разбор итогов инвентаризации (Excel).
+"""Раздел 3 месячного отчёта для ФП — разбор итогов инвентаризации (НИМБ или резервный Excel).
 
 В выгрузке учитываются только строки со статусом «Сохранение» = SAVE; RECALC
 не попадает ни в суммы, ни в объяснения. Порог обязательного объяснения —
@@ -90,3 +90,29 @@ def summarize(positions: list[Position]) -> dict:
         "explained": explained,
         "fallback_top_n": fallback,
     }
+
+
+
+def positions_from_snapshot(snapshot: dict, spot_key: str, month: str) -> list[Position]:
+    """Use exactly the frozen rows that generated the questions, including after restart."""
+    import math
+    if snapshot.get('source') not in ('nimba', 'xlsx'):
+        raise ValueError('Неизвестный источник инвентаризации.')
+    if snapshot.get('spot_key') != spot_key or snapshot.get('month') != month:
+        raise ValueError('Сохраненная инвентаризация относится к другому проекту или месяцу.')
+    if snapshot.get('source') == 'nimba' and snapshot.get('status') != 'approved':
+        raise ValueError('Инвентаризация не утверждена.')
+    rows = snapshot.get('positions')
+    if not isinstance(rows, list) or not rows:
+        raise ValueError('Нет сохраненных итогов инвентаризации; пустые данные не считаются нулевым результатом.')
+    result, codes = [], set()
+    for row in rows:
+        position = Position(**row)
+        if not position.code or position.code in codes:
+            raise ValueError('Повторяющийся или пустой код позиции инвентаризации.')
+        codes.add(position.code)
+        if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+               for v in (position.book_qty, position.fact_qty, position.diff_qty, position.diff_sum)):
+            raise ValueError('В инвентаризации отсутствует корректное число.')
+        result.append(position)
+    return result

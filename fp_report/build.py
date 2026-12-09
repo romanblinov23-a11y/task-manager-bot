@@ -254,6 +254,7 @@ def build_report(
     manager_name: str = ASK,
     answers: dict | None = None,
     spot_code: str = "",
+    inventory_date: str | None = None,
 ) -> str:
     """Возвращает путь к сохранённому docx.
 
@@ -320,11 +321,11 @@ def build_report(
         _fill_row(T[T_SEC2], label, [gp(code, "plan"), gp(code, "fact"), gp(code, "prev")], fmt)
     _fill_row(T[T_SEC2], "Списания по сроку годности, % выручки", pct_of_income("expenses_direct_writeoffs_expiration"), _pct)
 
-    # Раздел 3: инвентаризация (только SAVE)
+    # Раздел 3: сохраненный результат НИМБа или строки SAVE резервного Excel
     summary = summarize(inventory_positions)
     fact_revenue = income[1]
     total = summary["net_total"]
-    _set(T[T_INV_DAY].rows[1].cells[0], "см. файл инвентаризации")
+    _set(T[T_INV_DAY].rows[1].cells[0], ".".join(reversed(inventory_date.split("-"))) if inventory_date else "см. файл инвентаризации")
     _set(T[T_INV_DAY].rows[1].cells[1], _money(summary["surplus_total"]))
     _set(T[T_INV_DAY].rows[1].cells[2], _money(summary["shortage_total"]))
     _set(T[T_INV_DAY].rows[1].cells[3], _money(total))

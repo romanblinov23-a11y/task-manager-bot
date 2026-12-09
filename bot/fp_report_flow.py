@@ -1,7 +1,7 @@
 """Ежемесячный отчёт для учредителей: сбор данных Романом.
 
-Поток: /founders_report → проект (только с включённым отчётом для учредителей) → три файла в чат: шаблон на этот месяц
-(.docx, пустой), итоги инвентаризации (.xlsx) и отчёт за прошлый месяц (.docx, заполненный; можно
+Поток: /founders_report → проект (только с включённым отчётом для учредителей) → два файла в чат: шаблон на этот месяц
+(.docx, пустой) и отчёт за прошлый месяц (.docx, заполненный; можно
 написать «без прошлого отчёта») → данные из НИМБ → вопросы по одному в порядке шаблона →
 готовый report_park_ГГГГММ.docx уходит только Роману.
 
@@ -21,7 +21,8 @@ from telegram.ext import ContextTypes
 from config.timeutil import now as tz_now
 from fp_report.build import _MONTH_RU, ASK, build_report, count_open_fields
 from fp_report.collect import fetch_nimba_inputs
-from fp_report.inventory import load_save_positions
+from fp_report.inventory import load_save_positions, positions_from_snapshot
+from dataclasses import asdict
 from fp_report.previous import expected_label, is_blank_template, month_label_of, read_previous
 from fp_report.questions import apply_answer, build_questions, describe_field, missing_fields
 from fp_report.session import delete_session, load_inputs, load_session, save_inputs, save_session, session_dir
@@ -71,8 +72,6 @@ def _missing_files(uid: int, session: dict) -> list[str]:
     missing = []
     if not (directory / _TEMPLATE_NAME).exists():
         missing.append("шаблон на этот месяц (.docx, пустой)")
-    if not (directory / _INVENTORY_NAME).exists():
-        missing.append("итоги инвентаризации (.xlsx)")
     if not (directory / _PREVIOUS_NAME).exists() and not session.get("no_previous"):
         missing.append("отчёт за прошлый месяц (.docx) или «без прошлого отчёта»")
     return missing
@@ -99,13 +98,14 @@ async def on_fp_report_command(update: Update, context: ContextTypes.DEFAULT_TYP
             if previous.exists() and month_label_of(str(previous)) != expected_label(_month_before(month)):
                 await message.reply_text("Сохранённый прошлый отчёт не подходит к новому месяцу. Напиши «отмена», затем /founders_report " + month + " и пришли файлы заново.")
                 return
+            session["inventory_file_month"] = None  # Older Excel belongs to the previous selected month.
             session["month"] = month
             save_session(uid, session)
         await message.reply_text(
             f"Продолжаем отчёт для учредителей за {_month_label(session['month'])}. "
             "Для другого месяца: /founders_report ГГГГ-ММ. Для начала заново — «отмена»."
         )
-        await _ask_waiting_step(message, uid, session)
+        await _ask_waiting_step(message, uid, session, context)
         return
     markets = _available_markets(uid)
     if not markets:
@@ -145,10 +145,10 @@ async def _start(message, uid: int, market: dict, month: str) -> None:
     save_session(uid, {"market_id": market["id"], "month": month, "stage": "files", "questions": [], "index": 0, "answers": {}})
     await message.reply_text(
         f"Собираем отчёт для учредителей за {_month_label(month)} по «{market['name']}».\n"
-        "Пришли три файла, порядок любой:\n"
+        "Пришли два файла, порядок любой:\n"
         "1) шаблон отчёта для учредителей на этот месяц (.docx, пустой);\n"
-        "2) итоги инвентаризации (.xlsx), возьму только строки со статусом SAVE;\n"
-        "3) отчёт за прошлый месяц (.docx, заполненный). Если его нет, напиши «без прошлого отчёта»."
+        "2) отчёт за прошлый месяц (.docx, заполненный). Если его нет, напиши «без прошлого отчёта».\n\n"
+        "Итоги инвентаризации возьму из НИМБа: последняя по дате утвержденная инвентаризация внутри отчетного месяца. Excel нужен только как запасной вариант."
     )
 
 
@@ -158,7 +158,7 @@ async def on_fp_report_document(update: Update, context: ContextTypes.DEFAULT_TY
     if not has_fp_report_access(uid):
         return False
     session = load_session(uid)
-    if not session or session["stage"] != "files":
+    if not session or session["stage"] not in ("files", "retry"):
         return False
     message = update.effective_message
     document = message.document
@@ -167,7 +167,7 @@ async def on_fp_report_document(update: Update, context: ContextTypes.DEFAULT_TY
     directory.mkdir(parents=True, exist_ok=True)
 
     if file_name.endswith(".xlsx"):
-        target, label = directory / _INVENTORY_NAME, "итоги инвентаризации"
+        target, label = directory / _INVENTORY_NAME, "итоги инвентаризации из Excel"
     elif file_name.endswith(".docx"):
         incoming = directory / _INCOMING_NAME
         telegram_file = await document.get_file()
@@ -190,11 +190,13 @@ async def on_fp_report_document(update: Update, context: ContextTypes.DEFAULT_TY
         await _after_file(message, context, uid, session, label)
         return True
     else:
-        await message.reply_text("Нужны файлы .docx (шаблон и прошлый отчёт) и .xlsx (инвентаризация). Другие файлы не нужны.")
+        await message.reply_text("Нужны файлы .docx: шаблон и прошлый отчёт. Инвентаризацию загружу из НИМБа; .xlsx можно прислать как запасной вариант.")
         return True
 
     telegram_file = await document.get_file()
     await telegram_file.download_to_drive(str(target))
+    session["inventory_file_month"] = session["month"]
+    save_session(uid, session)
     await _after_file(message, context, uid, session, label)
     return True
 
@@ -210,14 +212,22 @@ async def _after_file(message, context: ContextTypes.DEFAULT_TYPE, uid: int, ses
 async def _start_collect(message, context: ContextTypes.DEFAULT_TYPE, uid: int, session: dict) -> None:
     session["stage"] = "collecting"
     save_session(uid, session)
-    await message.reply_text("Все файлы получены. Тяну данные из НИМБ, это займёт пару минут.")
+    await message.reply_text("Документы получены. Загружаю данные и последнюю утвержденную инвентаризацию из НИМБа. Если ты прислал Excel, использую его сохраненные строки. Это займет пару минут.")
     await _collect(message, context, uid, session)
 
 
 def _collect_sync(uid: int, spot_key: str, month: str) -> tuple[dict, list[dict]]:
     """Синхронная часть: НИМБ + разбор инвентаризации и прошлого отчёта + вопросы. Через asyncio.to_thread."""
-    inputs = fetch_nimba_inputs(spot_key, month)
-    positions = load_save_positions(str(session_dir(uid) / _INVENTORY_NAME))
+    session = load_session(uid) or {}
+    inventory_path = session_dir(uid) / _INVENTORY_NAME
+    uploaded = inventory_path.exists() and session.get("inventory_file_month", month) == month
+    inputs = fetch_nimba_inputs(spot_key, month, include_inventory=not uploaded)
+    if uploaded:
+        positions = load_save_positions(str(inventory_path))
+        inputs["inventory"] = {"source": "xlsx", "spot_key": spot_key, "month": month,
+                               "positions": [asdict(p) for p in positions]}
+    positions = positions_from_snapshot(inputs["inventory"], spot_key, month)
+    inputs["inventory"]["loaded_at"] = tz_now().isoformat()
     previous_path = session_dir(uid) / _PREVIOUS_NAME
     previous = read_previous(str(previous_path)) if previous_path.exists() else None
     return inputs, build_questions(inputs, positions, month, previous)
@@ -241,7 +251,12 @@ async def _collect(message, context: ContextTypes.DEFAULT_TYPE, uid: int, sessio
     save_inputs(uid, inputs)
     session.update({"stage": "questions", "questions": questions, "index": 0, "answers": {}})
     save_session(uid, session)
-    await message.reply_text(f"Данные из НИМБ получены. Вопросов по отчёту: {len(questions)}. Отвечаю по одному.")
+    inventory = inputs.get("inventory", {})
+    note = ""
+    if inventory.get("source") == "nimba":
+        note = (f" Инвентаризация №{inventory['document_number']} от {inventory['document_date']}: "
+                f"{len(inventory['positions'])} позиций. Итоги сохранены для этого отчета.")
+    await message.reply_text(f"Данные из НИМБ получены.{note} Вопросов по отчёту: {len(questions)}. Отвечаю по одному.")
     await _ask_current(message, session)
 
 
@@ -251,11 +266,14 @@ async def _ask_current(message, session: dict) -> None:
     await message.reply_text(f"Вопрос {session['index'] + 1} из {total}.\n\n{question['text']}")
 
 
-async def _ask_waiting_step(message, uid: int, session: dict) -> None:
+async def _ask_waiting_step(message, uid: int, session: dict, context=None) -> None:
     stage = session["stage"]
     if stage == "files":
         missing = _missing_files(uid, session)
-        await message.reply_text("Жду файлы: " + "; ".join(missing) + ".")
+        if not missing and context is not None:
+            await _start_collect(message, context, uid, session)
+        else:
+            await message.reply_text("Жду файлы: " + "; ".join(missing) + ".")
     elif stage == "collecting":
         if uid in _collecting:
             await message.reply_text("Данные из НИМБ ещё собираются, подожди.")
@@ -265,7 +283,7 @@ async def _ask_waiting_step(message, uid: int, session: dict) -> None:
                 "Файлы и ответы сохранились."
             )
     elif stage == "retry":
-        await message.reply_text("Не вышло собрать данные из НИМБ. Напиши «повтор» или «отмена».")
+        await message.reply_text("Не вышло собрать данные из НИМБ. Напиши «повтор» или «отмена». Для инвентаризации можно прислать резервный Excel.")
     elif stage == "questions":
         await _ask_current(message, session)
 
@@ -305,7 +323,7 @@ async def on_fp_report_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return True
 
     if session["stage"] != "questions":
-        await _ask_waiting_step(message, uid, session)
+        await _ask_waiting_step(message, uid, session, context)
         return True
 
     if not text:
@@ -363,7 +381,10 @@ async def _finish(message, context: ContextTypes.DEFAULT_TYPE, uid: int, session
     month = session["month"]
     directory = session_dir(uid)
     inputs = load_inputs(uid)
-    positions = load_save_positions(str(directory / _INVENTORY_NAME))
+    inventory = inputs.get("inventory")
+    positions = (positions_from_snapshot(inventory, market["surf_spot_key"], month) if inventory is not None
+                 else load_save_positions(str(directory / _INVENTORY_NAME)))
+    inventory_date = inventory.get("document_date") if inventory else None
 
     path = await asyncio.to_thread(
         build_report,
@@ -376,6 +397,7 @@ async def _finish(message, context: ContextTypes.DEFAULT_TYPE, uid: int, session
         shtat=inputs["shtat"],
         grafik=inputs["grafik"],
         inventory_positions=positions,
+        inventory_date=inventory_date,
         out_dir=str(directory / "out"),
         spot_code=market["surf_spot_key"].split("_")[0],
         answers={**_previous_defaults(uid), **session["answers"]},
