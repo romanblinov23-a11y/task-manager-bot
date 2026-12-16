@@ -13,7 +13,8 @@ from monitoring.markets import list_markets
 @pytest.fixture(autouse=True)
 def setup(monkeypatch):
     monkeypatch.setattr(menu.settings, 'ROMAN_TELEGRAM_ID', '42')
-    monkeypatch.setattr(release_notes, 'CURRENT_RELEASE', copy.deepcopy(release_notes.CURRENT_RELEASE))
+    monkeypatch.setattr(release_notes, 'CURRENT_RELEASE', {'id': '2026-12-09-inventory-test', 'changes': [
+        {'roles': ['owner'], 'commands': ['founders_report'], 'text': 'Теперь инвентаризация загружается автоматически'}]})
     releases._sending = False
     yield
     releases._sending = False

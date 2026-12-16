@@ -198,6 +198,10 @@ _QUESTION_BY_KEY.update(_BASELINE_FIELD_DEFS)
 # "report_id", "step_index", "answers", "is_supervisor_filling"}
 _pending: dict[str, dict] = {}
 
+# Manual immediate delivery and the scheduled job share the same status check.
+_finance_delivery_lock = asyncio.Lock()
+
+
 # telegram_user_id (str) -> {"report_id": int, "field_key": str} — точечная правка поля
 _editing: dict[str, dict] = {}
 
@@ -1345,6 +1349,70 @@ async def on_view_reports_delete_cancel(update: Update, context: ContextTypes.DE
     await query.edit_message_text("Отмена — отчёт не тронут.")
 
 
+def _send_finance_now_keyboard(report_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        "📨 Отправить в чат ФП сейчас", callback_data=f"shrep_forcesend:now:{report_id}")]])
+
+
+async def _send_approved_finance_report(bot: Bot, report_id: int) -> str:
+    async with _finance_delivery_lock:
+        report = get_report(report_id)
+        if not report:
+            return "missing"
+        if report["status"] == "dispatched":
+            return "already_sent"
+        if report["status"] != "approved":
+            return "not_approved"
+        market = get_market(report["market_id"])
+        if not market:
+            return "missing"
+        if not market.get("send_to_finance", 1):
+            return "disabled"
+        finance_chat = get_report_chat(report["market_id"], "finance")
+        if not finance_chat:
+            return "no_chat"
+        text = render_finance_report(market, report["report_date"], report["data"])
+        if finance_chat.get("mention"):
+            text = f"{finance_chat['mention']}\n\n{text}"
+        try:
+            await bot.send_message(chat_id=finance_chat["chat_id"], text=text,
+                                   message_thread_id=finance_chat.get("message_thread_id"))
+        except Exception as exc:
+            logger.warning("Не отправлен согласованный отчет %s (%s)", report_id, type(exc).__name__)
+            return "failed"
+        set_report_status(report_id, "dispatched")
+        return "sent"
+
+
+async def on_shift_report_send_finance_now(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not is_owner(query.from_user.id):
+        await query.answer("Отправлять отчет в чат ФП может только владелец", show_alert=True)
+        return
+    raw_id = query.data.rsplit(":", 1)[-1]
+    if not raw_id.isdigit():
+        await query.answer("Отчет не найден", show_alert=True)
+        return
+    await query.answer()
+    result = await _send_approved_finance_report(context.bot, int(raw_id))
+    if result in ("sent", "already_sent"):
+        text = "✅ Отчёт отправлен в чат ФП." if result == "sent" else "✅ Этот отчёт уже отправлен в чат ФП."
+        try:
+            await query.edit_message_text(text, reply_markup=None)
+        except Exception:
+            # Delivery is already committed: a failed UI update must not resend it.
+            logger.warning("Не обновлена кнопка отправленного отчета %s", raw_id)
+        return
+    errors = {
+        "missing": "Отчет или проект не найден.",
+        "not_approved": "Отчет сейчас не согласован. Сначала согласуй его актуальную версию.",
+        "disabled": "Для этого проекта отправка в чат ФП отключена в настройках.",
+        "no_chat": "Для этой кофейни не привязан чат ФП. Подключи его через /register_report_chat и нажми кнопку снова.",
+        "failed": "Не получилось отправить отчет в чат ФП. Проверь доступ бота к чату и нажми кнопку снова. Отчет сохранен.",
+    }
+    await query.message.reply_text(errors[result])
+
+
 async def on_view_reports_force_send_finance(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """«📨 Отправить в чат ФП» в архиве (/view_reports) — принудительно
     (пере)отправляет отчёт за выбранный день в реальный чат финпартнёров,
@@ -1354,6 +1422,9 @@ async def on_view_reports_force_send_finance(update: Update, context: ContextTyp
     Версия текста — ВНЕШНЯЯ (render_finance_report), та же, что уходит
     туда обычно, без владельческого плана."""
     query = update.callback_query
+    if query.data.startswith("shrep_forcesend:now:"):
+        await on_shift_report_send_finance_now(update, context)
+        return
     if not is_owner(query.from_user.id):
         await query.answer()
         return
@@ -1656,14 +1727,23 @@ async def on_shift_report_owner_approve(update: Update, context: ContextTypes.DE
         await query.answer()
         return
     report_id = int(query.data.split(":", 1)[1])
-    report = get_report(report_id)
-    if not report:
-        await query.answer("Отчёт не найден", show_alert=True)
-        return
+    async with _finance_delivery_lock:
+        report = get_report(report_id)
+        if not report:
+            await query.answer("Отчёт не найден", show_alert=True)
+            return
+        if report["status"] == "dispatched":
+            await query.answer("Этот отчет уже отправлен в чат ФП", show_alert=True)
+            return
+        if report["status"] not in ("awaiting_owner", "approved"):
+            await query.answer("Отчет сейчас не ожидает согласования владельца", show_alert=True)
+            return
+        if report["status"] == "awaiting_owner":
+            set_report_status(report_id, "approved")
     await query.answer("Согласовано")
-    set_report_status(report_id, "approved")
+    await query.message.reply_text("✅ Согласовано. Отчёт готов к отправке в чат финпартнёров.",
+                                   reply_markup=_send_finance_now_keyboard(report_id))
     await query.edit_message_reply_markup(reply_markup=None)
-    await query.message.reply_text("✅ Согласовано. Отчёт уйдёт в чат финпартнёров завтра в 10:00.")
 
 
 async def on_shift_report_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1924,19 +2004,11 @@ async def send_pending_reports(bot: Bot) -> None:
         if not market:
             continue
 
-        finance_chat = get_report_chat(report["market_id"], "finance") if market.get("send_to_finance", 1) else None
-        if finance_chat:
-            text = render_finance_report(market, report["report_date"], report["data"])
-            if finance_chat.get("mention"):
-                text = f"{finance_chat['mention']}\n\n{text}"
-            try:
-                await bot.send_message(
-                    chat_id=finance_chat["chat_id"], text=text, message_thread_id=finance_chat.get("message_thread_id")
-                )
-            except Exception:
-                pass
+        if not market.get("send_to_finance", 1):
+            set_report_status(report["id"], "dispatched")
+            continue
+        await _send_approved_finance_report(bot, report["id"])
 
-        set_report_status(report["id"], "dispatched")
 
 
 async def send_team_morning_messages(bot: Bot) -> None:
